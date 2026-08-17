@@ -1,0 +1,454 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>🐤 Flappy Bird</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    height: 100%;
+    background: linear-gradient(160deg, #2b1055, #7597de);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: "Segoe UI", Tahoma, sans-serif;
+    overflow: hidden;
+    -webkit-tap-highlight-color: transparent;
+  }
+  #wrap {
+    position: relative;
+    box-shadow: 0 20px 60px rgba(0,0,0,.45);
+    border-radius: 16px;
+    overflow: hidden;
+  }
+  canvas {
+    display: block;
+    border-radius: 16px;
+    touch-action: none;
+  }
+  #hint {
+    position: absolute;
+    bottom: 14px;
+    left: 0; right: 0;
+    text-align: center;
+    color: rgba(255,255,255,.85);
+    font-size: 13px;
+    letter-spacing: .5px;
+    pointer-events: none;
+    text-shadow: 0 1px 3px rgba(0,0,0,.4);
+  }
+</style>
+</head>
+<body>
+  <div id="wrap">
+    <canvas id="game" width="400" height="600"></canvas>
+    <div id="hint">คลิก / แตะ / กด Space เพื่อบิน</div>
+  </div>
+
+<script>
+(() => {
+  "use strict";
+
+  const canvas = document.getElementById("game");
+  const ctx = canvas.getContext("2d");
+  const W = canvas.width;
+  const H = canvas.height;
+
+  // ---------- เสียง (Web Audio API) ----------
+  let audioCtx = null;
+  function ensureAudio() {
+    if (!audioCtx) {
+      try { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); }
+      catch (e) { audioCtx = null; }
+    }
+    if (audioCtx && audioCtx.state === "suspended") audioCtx.resume();
+  }
+  function beep(freq, dur, type = "square", vol = 0.15) {
+    if (!audioCtx) return;
+    const t = audioCtx.currentTime;
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, t);
+    gain.gain.setValueAtTime(vol, t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    osc.connect(gain).connect(audioCtx.destination);
+    osc.start(t);
+    osc.stop(t + dur);
+  }
+  const sndFlap  = () => beep(520, 0.12, "square", 0.12);
+  const sndScore = () => { beep(660, 0.10, "sine", 0.18); setTimeout(() => beep(880, 0.12, "sine", 0.18), 70); };
+  function sndHit() {
+    if (!audioCtx) return;
+    const t = audioCtx.currentTime;
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = "sawtooth";
+    osc.frequency.setValueAtTime(280, t);
+    osc.frequency.exponentialRampToValueAtTime(60, t + 0.35);
+    gain.gain.setValueAtTime(0.22, t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.4);
+    osc.connect(gain).connect(audioCtx.destination);
+    osc.start(t); osc.stop(t + 0.4);
+  }
+
+  // ---------- ค่าตั้งเกม ----------
+  const GRAVITY = 0.45;
+  const FLAP = -7.8;
+  const PIPE_GAP = 165;
+  const PIPE_W = 64;
+  const PIPE_SPACING = 220;
+  const PIPE_SPEED = 2.4;
+  const GROUND_H = 90;
+
+  const COLORS = {
+    pipe: "#3ddc84",
+    pipeDark: "#26a65b",
+    pipeLip: "#1f8a4c",
+    ground: "#f4d35e",
+    groundDark: "#e0b53f",
+    bird: "#ff5e5e",
+    birdWing: "#ffd166",
+    beak: "#ff9f1c",
+  };
+
+  // ---------- สถานะ ----------
+  const STATE = { READY: 0, PLAY: 1, OVER: 2 };
+  let state = STATE.READY;
+
+  let bird, pipes, score, best, frame, groundX;
+  best = parseInt(localStorage.getItem("flappyBest") || "0", 10);
+
+  // เมฆพื้นหลัง
+  const clouds = [
+    { x: 60,  y: 110, s: 1.0 },
+    { x: 250, y: 70,  s: 0.8 },
+    { x: 330, y: 180, s: 1.2 },
+    { x: 150, y: 230, s: 0.7 },
+  ];
+
+  function reset() {
+    bird = { x: 110, y: H / 2, vy: 0, r: 15, rot: 0 };
+    pipes = [];
+    score = 0;
+    frame = 0;
+    groundX = 0;
+    for (let i = 0; i < 3; i++) {
+      pipes.push(makePipe(W + 60 + i * PIPE_SPACING));
+    }
+  }
+
+  function makePipe(x) {
+    const margin = 70;
+    const minTop = margin;
+    const maxTop = H - GROUND_H - PIPE_GAP - margin;
+    const topH = minTop + Math.random() * (maxTop - minTop);
+    return { x, topH, passed: false };
+  }
+
+  // ---------- อินพุต ----------
+  function flap() {
+    ensureAudio();
+    if (state === STATE.READY) {
+      state = STATE.PLAY;
+      bird.vy = FLAP;
+      sndFlap();
+    } else if (state === STATE.PLAY) {
+      bird.vy = FLAP;
+      sndFlap();
+    } else if (state === STATE.OVER) {
+      // หน่วงเล็กน้อยกันกดพลาดทันทีหลังตาย
+      if (overTimer > 12) { reset(); state = STATE.READY; }
+    }
+  }
+  let overTimer = 0;
+
+  canvas.addEventListener("mousedown", flap);
+  canvas.addEventListener("touchstart", (e) => { e.preventDefault(); flap(); }, { passive: false });
+  window.addEventListener("keydown", (e) => {
+    if (e.code === "Space" || e.code === "ArrowUp") { e.preventDefault(); flap(); }
+  });
+
+  // ---------- อัปเดต ----------
+  function update() {
+    frame++;
+    groundX = (groundX - PIPE_SPEED) % 24;
+
+    for (const c of clouds) {
+      c.x -= 0.25 * c.s;
+      if (c.x < -60) { c.x = W + 60; c.y = 50 + Math.random() * 200; }
+    }
+
+    if (state === STATE.PLAY) {
+      bird.vy += GRAVITY;
+      bird.y += bird.vy;
+      bird.rot = Math.max(-0.5, Math.min(1.4, bird.vy * 0.07));
+
+      // เลื่อนท่อ
+      for (const p of pipes) {
+        p.x -= PIPE_SPEED;
+        if (!p.passed && p.x + PIPE_W < bird.x) {
+          p.passed = true;
+          score++;
+          sndScore();
+        }
+      }
+      // รีไซเคิลท่อ
+      if (pipes.length && pipes[0].x + PIPE_W < -10) {
+        pipes.shift();
+        const lastX = pipes[pipes.length - 1].x;
+        pipes.push(makePipe(lastX + PIPE_SPACING));
+      }
+
+      // ชนพื้น/เพดาน
+      if (bird.y + bird.r >= H - GROUND_H) {
+        bird.y = H - GROUND_H - bird.r;
+        gameOver();
+      }
+      if (bird.y - bird.r <= 0) {
+        bird.y = bird.r;
+        bird.vy = 0;
+      }
+
+      // ชนท่อ
+      for (const p of pipes) {
+        if (bird.x + bird.r > p.x && bird.x - bird.r < p.x + PIPE_W) {
+          if (bird.y - bird.r < p.topH || bird.y + bird.r > p.topH + PIPE_GAP) {
+            gameOver();
+          }
+        }
+      }
+    } else if (state === STATE.READY) {
+      bird.y = H / 2 + Math.sin(frame * 0.08) * 8;
+    } else if (state === STATE.OVER) {
+      overTimer++;
+      if (bird.y + bird.r < H - GROUND_H) {
+        bird.vy += GRAVITY;
+        bird.y += bird.vy;
+        bird.rot = Math.min(1.6, bird.rot + 0.05);
+      } else {
+        bird.y = H - GROUND_H - bird.r;
+      }
+    }
+  }
+
+  function gameOver() {
+    if (state !== STATE.PLAY) return;
+    state = STATE.OVER;
+    overTimer = 0;
+    sndHit();
+    if (score > best) {
+      best = score;
+      localStorage.setItem("flappyBest", String(best));
+    }
+  }
+
+  // ---------- วาด ----------
+  function drawBackground() {
+    const sky = ctx.createLinearGradient(0, 0, 0, H);
+    sky.addColorStop(0, "#4ec0ff");
+    sky.addColorStop(1, "#b3ecff");
+    ctx.fillStyle = sky;
+    ctx.fillRect(0, 0, W, H);
+
+    // เมฆ
+    ctx.fillStyle = "rgba(255,255,255,.85)";
+    for (const c of clouds) drawCloud(c.x, c.y, c.s);
+  }
+
+  function drawCloud(x, y, s) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(s, s);
+    ctx.beginPath();
+    ctx.arc(0, 0, 18, 0, Math.PI * 2);
+    ctx.arc(20, 4, 22, 0, Math.PI * 2);
+    ctx.arc(44, 0, 16, 0, Math.PI * 2);
+    ctx.arc(22, -10, 16, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawPipes() {
+    for (const p of pipes) {
+      // ท่อบน
+      pipeBody(p.x, 0, PIPE_W, p.topH, true);
+      // ท่อล่าง
+      const by = p.topH + PIPE_GAP;
+      pipeBody(p.x, by, PIPE_W, H - GROUND_H - by, false);
+    }
+  }
+
+  function pipeBody(x, y, w, h, isTop) {
+    const grad = ctx.createLinearGradient(x, 0, x + w, 0);
+    grad.addColorStop(0, COLORS.pipeDark);
+    grad.addColorStop(0.4, COLORS.pipe);
+    grad.addColorStop(0.6, COLORS.pipe);
+    grad.addColorStop(1, COLORS.pipeDark);
+    ctx.fillStyle = grad;
+    ctx.fillRect(x, y, w, h);
+
+    // ขอบปากท่อ
+    const lipH = 22;
+    const lipY = isTop ? y + h - lipH : y;
+    ctx.fillStyle = COLORS.pipeLip;
+    ctx.fillRect(x - 5, lipY, w + 10, lipH);
+    ctx.fillStyle = COLORS.pipe;
+    ctx.fillRect(x - 5, lipY + 3, w + 10, lipH - 8);
+    // เงาขอบ
+    ctx.fillStyle = "rgba(0,0,0,.12)";
+    ctx.fillRect(x + w - 10, y, 10, h);
+  }
+
+  function drawGround() {
+    ctx.fillStyle = COLORS.ground;
+    ctx.fillRect(0, H - GROUND_H, W, GROUND_H);
+    // ลายขีด
+    ctx.fillStyle = COLORS.groundDark;
+    for (let i = -1; i < W / 24 + 1; i++) {
+      ctx.fillRect(i * 24 + groundX, H - GROUND_H, 12, 14);
+    }
+    ctx.fillStyle = "rgba(0,0,0,.08)";
+    ctx.fillRect(0, H - GROUND_H + 18, W, GROUND_H - 18);
+    ctx.fillStyle = "#8bc34a";
+    ctx.fillRect(0, H - GROUND_H - 6, W, 8);
+  }
+
+  function drawBird() {
+    ctx.save();
+    ctx.translate(bird.x, bird.y);
+    ctx.rotate(bird.rot);
+
+    // ตัว
+    ctx.fillStyle = COLORS.bird;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, bird.r + 3, bird.r, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // ปีก (ขยับตามจังหวะ)
+    const wingFlap = Math.sin(frame * 0.4) * 5;
+    ctx.fillStyle = COLORS.birdWing;
+    ctx.beginPath();
+    ctx.ellipse(-2, 2 + wingFlap * 0.2, 9, 6, -0.3, 0, Math.PI * 2);
+    ctx.fill();
+
+    // ตา
+    ctx.fillStyle = "#fff";
+    ctx.beginPath();
+    ctx.arc(7, -6, 6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "#222";
+    ctx.beginPath();
+    ctx.arc(9, -6, 3, 0, Math.PI * 2);
+    ctx.fill();
+
+    // ปาก
+    ctx.fillStyle = COLORS.beak;
+    ctx.beginPath();
+    ctx.moveTo(13, -2);
+    ctx.lineTo(24, 1);
+    ctx.lineTo(13, 5);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  function drawScore() {
+    if (state === STATE.PLAY || state === STATE.OVER) {
+      ctx.fillStyle = "#fff";
+      ctx.strokeStyle = "rgba(0,0,0,.35)";
+      ctx.lineWidth = 4;
+      ctx.font = "bold 56px 'Segoe UI', sans-serif";
+      ctx.textAlign = "center";
+      ctx.strokeText(score, W / 2, 90);
+      ctx.fillText(score, W / 2, 90);
+    }
+  }
+
+  function roundRect(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+
+  function drawReady() {
+    ctx.fillStyle = "#fff";
+    ctx.strokeStyle = "rgba(0,0,0,.3)";
+    ctx.lineWidth = 4;
+    ctx.textAlign = "center";
+    ctx.font = "bold 40px 'Segoe UI', sans-serif";
+    ctx.strokeText("Flappy Bird", W / 2, 160);
+    ctx.fillText("Flappy Bird", W / 2, 160);
+
+    ctx.font = "20px 'Segoe UI', sans-serif";
+    ctx.fillStyle = "rgba(255,255,255,.95)";
+    ctx.fillText("แตะเพื่อเริ่มเล่น", W / 2, 210);
+    ctx.fillText("🏆 สถิติ: " + best, W / 2, 245);
+  }
+
+  function drawOver() {
+    ctx.fillStyle = "rgba(0,0,0,.35)";
+    ctx.fillRect(0, 0, W, H);
+
+    const bx = W / 2 - 130, by = 170, bw = 260, bh = 230;
+    ctx.fillStyle = "#fff7e6";
+    roundRect(bx, by, bw, bh, 20);
+    ctx.fill();
+    ctx.strokeStyle = "#e0b53f";
+    ctx.lineWidth = 5;
+    roundRect(bx, by, bw, bh, 20);
+    ctx.stroke();
+
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#ff5e5e";
+    ctx.font = "bold 38px 'Segoe UI', sans-serif";
+    ctx.fillText("Game Over", W / 2, by + 55);
+
+    ctx.fillStyle = "#444";
+    ctx.font = "22px 'Segoe UI', sans-serif";
+    ctx.fillText("คะแนน", W / 2, by + 100);
+    ctx.fillStyle = "#222";
+    ctx.font = "bold 44px 'Segoe UI', sans-serif";
+    ctx.fillText(score, W / 2, by + 145);
+
+    ctx.fillStyle = "#e0a800";
+    ctx.font = "20px 'Segoe UI', sans-serif";
+    ctx.fillText("🏆 สถิติสูงสุด: " + best, W / 2, by + 178);
+
+    if (overTimer > 12) {
+      const pulse = 0.6 + Math.sin(frame * 0.12) * 0.4;
+      ctx.fillStyle = `rgba(61,220,132,${pulse})`;
+      ctx.font = "bold 18px 'Segoe UI', sans-serif";
+      ctx.fillText("▶ แตะเพื่อเล่นอีกครั้ง", W / 2, by + 210);
+    }
+  }
+
+  function render() {
+    drawBackground();
+    drawPipes();
+    drawGround();
+    drawBird();
+    drawScore();
+    if (state === STATE.READY) drawReady();
+    if (state === STATE.OVER) drawOver();
+  }
+
+  // ---------- ลูปหลัก ----------
+  function loop() {
+    update();
+    render();
+    requestAnimationFrame(loop);
+  }
+
+  reset();
+  loop();
+})();
+</script>
+</body>
+</html>
